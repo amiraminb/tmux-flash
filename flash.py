@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Character hints for tmux copy mode. Uses only the Python standard library."""
+
+import curses
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import termios
+import tty
+import unicodedata
+from dataclasses import dataclass
+
+
+LABELS = "asfghjklqwertuiozxvbnm"
+STATE = "#{pane_in_mode} #{pane_width} #{pane_height} #{scroll_position}"
+SGR = re.compile(r"(\x1b\[[0-9;:]*m)")
+RESET = "\x1b[0m"
+DIM = "\x1b[2m"
+
+
+def tmux(*args):
+    return subprocess.check_output(
+        ["tmux", *map(str, args)], text=True, encoding="utf-8", stderr=subprocess.PIPE
+    )
+
+
+def char_width(char):
+    if unicodedata.category(char) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def cells(line):
+    """Yield (column, text, width), keeping combining marks with their base."""
+    column = 0
+    text = ""
+    width = 0
+    for char in line:
+        size = char_width(char)
+        if size == 0:
+            text += char
+            continue
+        if text:
+            yield column, text, width
+            column += width
+        text, width = char, size
+    if text:
+        yield column, text, width
+
+
+@dataclass(frozen=True)
+class Match:
+    row: int
+    column: int
+    step: int
+
+
+@dataclass
+class Snapshot:
+    state: str
+    width: int
+    height: int
+    lines: list
+    ansi_lines: list
+    cursor_x: int
+    cursor_y: int
+
+    @classmethod
+    def capture(cls, pane):
+        # -M reads copy mode's frozen backing grid. Offset it by the current
+        # scroll position, rather than accidentally searching the live bottom.
+        output = tmux(
+            "display-message", "-p", "-t", pane,
+            STATE + " #{copy_cursor_x} #{copy_cursor_y}", ";",
+            "capture-pane", "-p", "-e", "-M", "-t", pane,
+            "-S", "#{e|-:0,#{scroll_position}}",
+            "-E", "#{e|-:#{e|-:#{pane_height},1},#{scroll_position}}",
+        )
+        metadata, content = output.split("\n", 1)
+        state, cursor_x, cursor_y = metadata.rsplit(" ", 2)
+        mode, width, height, _ = map(int, state.split())
+        if not mode:
+            raise ValueError("enter copy mode first")
+        ansi_lines = content.split("\n")[:height]
+        return cls(state, width, height, [SGR.sub("", line) for line in ansi_lines], ansi_lines,
+                   int(cursor_x), int(cursor_y))
+
+    def matches(self, query):
+        return [
+            Match(row, column, step)
+            for row, line in enumerate(self.lines)
+            for step, (column, text, _) in enumerate(cells(line))
+            if column < self.width and text.startswith(query)
+        ]
+
+    def find(self, query, direction):
+        # Capture order is already screen reading order. Skip the character
+        # under the cursor, then take the next match in the requested direction.
+        cursor = self.cursor_y * self.width + self.cursor_x
+        matches = [match for match in self.matches(query)
+                   if direction * (match.row * self.width + match.column - cursor) > 0]
+        if direction < 0:
+            matches.reverse()
+        if not matches:
+            return None, {}
+        return matches[0], dict(zip(LABELS, matches[1:]))
+
+
+def render_frame(snapshot, direction, hints=None, anchor=None):
+    """Paint a complete frame without clearing or switching terminal screens."""
+    output = ["\x1b[?2026h\x1b[?25l\x1b[?7l", RESET]
+    original_styles = []
+    dimmed = False
+    cursor = snapshot.cursor_y * snapshot.width + snapshot.cursor_x
+    for row, line in enumerate(snapshot.ansi_lines):
+        output.append(f"\x1b[{row + 1};1H")
+        column = 0
+        tokens = SGR.split(line)
+        # Explicit padding removes old labels without an intermediate blank frame.
+        tokens.append(" " * max(0, snapshot.width - sum(w for _, _, w in cells(snapshot.lines[row]))))
+        for token in tokens:
+            if SGR.fullmatch(token):
+                if token in (RESET, "\x1b[m") or token.startswith("\x1b[0;"):
+                    original_styles.clear()
+                original_styles.append(token)
+                output.append(token)
+                if dimmed:
+                    output.append(DIM)
+                continue
+            for _, text, width in cells(token):
+                if column + width > snapshot.width:
+                    break
+                should_dim = direction * (row * snapshot.width + column - cursor) > 0
+                if should_dim != dimmed:
+                    output.append(DIM if should_dim else RESET + "".join(original_styles))
+                    dimmed = should_dim
+                output.append(text)
+                column += width
+    for label, match in (hints or {}).items():
+        output.append(f"\x1b[{match.row + 1};{match.column + 1}H{RESET}\x1b[1;7m\x1b[35m{label}")
+    row, column = snapshot.cursor_y, snapshot.cursor_x
+    if anchor is not None:
+        row, column = anchor.row, anchor.column
+        for x, text, _ in cells(snapshot.lines[row]):
+            if x == column:
+                output.append(f"\x1b[{row + 1};{column + 1}H{RESET}\x1b[1m{text}")
+                break
+    output.append(f"{RESET}\x1b[{row + 1};{min(column, snapshot.width - 1) + 1}H\x1b[?25h\x1b[?2026l")
+    return "".join(output)
+
+
+class Terminal:
+    """Raw input and buffered ANSI output; never enter/leave an alternate screen."""
+
+    KEYS = {
+        b"\x1b[A": curses.KEY_UP, b"\x1b[B": curses.KEY_DOWN,
+        b"\x1b[C": curses.KEY_RIGHT, b"\x1b[D": curses.KEY_LEFT,
+        b"\x1b[H": curses.KEY_HOME, b"\x1b[F": curses.KEY_END,
+        b"\x1b[1~": curses.KEY_HOME, b"\x1b[4~": curses.KEY_END,
+        b"\x1b[2~": curses.KEY_IC, b"\x1b[3~": curses.KEY_DC,
+        b"\x1b[5~": curses.KEY_PPAGE, b"\x1b[6~": curses.KEY_NPAGE,
+        b"\x1bOP": curses.KEY_F1, b"\x1bOQ": curses.KEY_F2,
+        b"\x1bOR": curses.KEY_F3, b"\x1bOS": curses.KEY_F4,
+    }
+    KEYS.update({b"\x1bO" + bytes([c]): key for c, key in
+                 zip(b"ABCDHF", (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_RIGHT,
+                                curses.KEY_LEFT, curses.KEY_HOME, curses.KEY_END))})
+    KEYS.update({f"\x1b[{code}~".encode(): curses.KEY_F1 + index
+                 for index, code in enumerate((15, 17, 18, 19, 20, 21, 23, 24), 4)})
+
+    def __enter__(self):
+        self.fd = sys.stdin.fileno()
+        self.settings = termios.tcgetattr(self.fd)
+        self.resized = False
+        self.resize_handler = signal.signal(signal.SIGWINCH, self.resize)
+        # TCSANOW preserves characters typed while the popup was starting.
+        tty.setraw(self.fd, termios.TCSANOW)
+        return self
+
+    def __exit__(self, *_):
+        self.hide_cursor()
+        termios.tcsetattr(self.fd, termios.TCSANOW, self.settings)
+        signal.signal(signal.SIGWINCH, self.resize_handler)
+        # Leave the last frame intact. Tmux restores the original pane on close.
+
+    def resize(self, *_):
+        self.resized = True
+
+    def hide_cursor(self):
+        sys.stdout.write("\x1b[?25l")
+        sys.stdout.flush()
+
+    def handoff_cursor(self, match):
+        # Position the hidden popup cursor at the destination before tmux
+        # reveals the underlying copy cursor at the same location.
+        sys.stdout.write(f"\x1b[?25l\x1b[{match.row + 1};{match.column + 1}H")
+        sys.stdout.flush()
+
+    def draw(self, snapshot, direction, hints=None, anchor=None):
+        sys.stdout.write(render_frame(snapshot, direction, hints, anchor))
+        sys.stdout.flush()
+
+    def get_wch(self):
+        while not self.resized:
+            if not select.select([self.fd], [], [], 0.1)[0]:
+                continue
+            data = os.read(self.fd, 1)
+            if not data:
+                return "\x1b"
+            if data == b"\x1b":
+                while select.select([self.fd], [], [], 0.01)[0]:
+                    data += os.read(self.fd, 1)
+                    if data in self.KEYS:
+                        return self.KEYS[data]
+                    if not any(key.startswith(data) for key in self.KEYS):
+                        break
+                return "\x1b"
+            length = 1
+            if data[0] >= 0xF0:
+                length = 4
+            elif data[0] >= 0xE0:
+                length = 3
+            elif data[0] >= 0xC0:
+                length = 2
+            while len(data) < length:
+                part = os.read(self.fd, length - len(data))
+                if not part:
+                    return "\x1b"
+                data += part
+            return data.decode("utf-8", errors="replace")
+        return curses.KEY_RESIZE
+
+
+def read_key(screen):
+    key = screen.get_wch()
+    if key in ("\x1b", "\x03", "\x07", curses.KEY_RESIZE):
+        return None
+    return key
+
+
+def tmux_key(key):
+    special = {
+        "\x00": "C-Space", "\t": "Tab", "\n": "Enter", "\r": "Enter", "\x7f": "BSpace",
+        curses.KEY_BACKSPACE: "BSpace", curses.KEY_ENTER: "Enter",
+        curses.KEY_UP: "Up", curses.KEY_DOWN: "Down",
+        curses.KEY_LEFT: "Left", curses.KEY_RIGHT: "Right",
+        curses.KEY_HOME: "Home", curses.KEY_END: "End",
+        curses.KEY_PPAGE: "PPage", curses.KEY_NPAGE: "NPage",
+        curses.KEY_DC: "DC", curses.KEY_IC: "IC",
+    }
+    if key in special:
+        return special[key]
+    if isinstance(key, str):
+        return "C-" + chr(ord(key) + 64).lower() if 0 < ord(key) < 32 else key
+    if curses.KEY_F1 <= key <= curses.KEY_F12:
+        return "F" + str(key - curses.KEY_F1 + 1)
+    return None
+
+
+def interact(screen, pane, snapshot, direction):
+    # Enter Flash as soon as f/F is pressed, before reading the search character.
+    screen.draw(snapshot, direction)
+    query = read_key(screen)
+    if query is None:
+        return None, None
+    if not isinstance(query, str) or not query.isprintable():
+        return None, tmux_key(query)
+    anchor, hints = snapshot.find(query, direction)
+    if anchor is None:
+        return f"no matches for {query!r}", None
+    screen.hide_cursor()
+    message = jump(pane, snapshot, anchor)
+    if message is None:
+        screen.handoff_cursor(anchor)
+    if message is not None or not hints:
+        return message, None
+    screen.draw(snapshot, direction, hints, anchor)
+    while True:
+        key = read_key(screen)
+        if key is None:
+            return None, None
+        if key in hints:
+            screen.hide_cursor()
+            message = jump(pane, snapshot, hints[key])
+            if message is None:
+                screen.handoff_cursor(hints[key])
+            return message, None
+        replay = tmux_key(key)
+        if replay is not None:
+            return None, replay
+
+
+def jump(pane, snapshot, match):
+    metadata = tmux("display-message", "-p", "-t", pane,
+                    STATE + " #{copy_cursor_x} #{copy_cursor_y}").strip()
+    state, column, row = metadata.rsplit(" ", 2)
+    if state != snapshot.state:
+        return "pane changed; try again"
+    column, row = int(column), int(row)
+
+    # Move directly from the current position instead of visiting top-left.
+    # Native vertical motion stays on physical rows, including soft wraps.
+    vertical = match.row - row
+    if vertical:
+        column = int(tmux(
+            "send-keys", "-t", pane, "-N", abs(vertical), "-X",
+            "cursor-down" if vertical > 0 else "cursor-up", ";",
+            "display-message", "-p", "-t", pane, "#{copy_cursor_x}",
+        ))
+
+    # Vertical motion may follow the end of an empty line. Count actual glyphs
+    # from that position: cursor-right skips wide-character padding cells.
+    line_cells = list(cells(snapshot.lines[match.row]))
+    step = sum(1 for x, _, _ in line_cells if x < column)
+    line_width = sum(width for _, _, width in line_cells)
+    step += max(0, column - line_width)
+    distance = match.step - step
+    if distance:
+        tmux("send-keys", "-t", pane, "-N", abs(distance), "-X",
+             "cursor-right" if distance > 0 else "cursor-left")
+    return None
+
+
+def main():
+    if len(sys.argv) != 4 or sys.argv[3] not in ("forward", "backward"):
+        print("Usage: flash.py PANE CLIENT forward|backward", file=sys.stderr)
+        return 1
+    pane, client, direction = sys.argv[1:]
+    if not pane.startswith("%"):
+        pane = "%" + pane
+    message = None
+    try:
+        snapshot = Snapshot.capture(pane)
+        with Terminal() as screen:
+            message, replay = interact(screen, pane, snapshot,
+                                       1 if direction == "forward" else -1)
+        if replay is not None:
+            # The binding replays this key only after the popup closes,
+            # so keys such as y reach copy mode instead of the popup.
+            tmux("set-option", "-p", "-t", pane, "@flash-replay-key", replay)
+    except KeyboardInterrupt:
+        return 0
+    except subprocess.CalledProcessError as error:
+        message = error.stderr.strip() or str(error)
+    except (ValueError, curses.error, OSError) as error:
+        message = str(error)
+    if message:
+        # Literal arguments, never interpolate captured terminal text into a
+        # shell command. Escape # so a queried character cannot become a format.
+        tmux("display-message", "-c", client, "Flash: " + message.replace("#", "##"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
