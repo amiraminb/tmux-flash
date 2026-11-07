@@ -117,7 +117,7 @@ class FlashTests(unittest.TestCase):
             for target in targets:
                 self.assert_jump(snapshot, target)
 
-    def test_dense_popup_jumps_after_one_label(self):
+    def test_dense_overlay_jumps_after_one_label(self):
         self.copy("a" * 135 + "\r\nready")
         self.tmux("send-keys", "-t", self.pane, "-X", "top-line")
         self.load_flash()
@@ -202,7 +202,7 @@ class FlashTests(unittest.TestCase):
         return output
 
     def find(self, terminal, char, key="f"):
-        self.tmux("set-option", "-g", "@test-popup-closed", 0)
+        self.tmux("set-option", "-g", "@test-overlay-closed", 0)
         os.write(terminal, key.encode())
         output = self.wait_output(terminal, b"[2m")
         os.write(terminal, char.encode())
@@ -210,14 +210,14 @@ class FlashTests(unittest.TestCase):
 
     def load_flash(self):
         self.tmux("run-shell", str(ROOT / "flash.tmux"))
-        # Signal actual popup completion so the next test keystroke can't race
+        # Signal actual overlay completion so the next test keystroke can't race
         # the helper's exit after it has moved the underlying copy cursor.
         for key in ("f", "F"):
             binding = shlex.split(self.tmux("list-keys", "-T", "copy-mode-vi", key))
-            binding[-1] += " ; set-option -g @test-popup-closed 1"
+            binding[-1] += " ; set-option -g @test-overlay-closed 1"
             self.tmux(*binding)
 
-    def test_real_popup_binding_and_cancellation(self):
+    def test_real_overlay_binding_and_cancellation(self):
         snapshot = self.copy("first alpha\r\nsecond apple\r\nready\r\n")
         self.tmux("send-keys", "-t", self.pane, "-X", "top-line")
         self.load_flash()
@@ -237,7 +237,7 @@ class FlashTests(unittest.TestCase):
         os.write(terminal, b"\x1b")
         self.wait_cursor(terminal, "7,1")
 
-    def test_popup_exit_keeps_content_visible(self):
+    def test_overlay_exit_keeps_content_visible(self):
         self.copy("first alpha\r\nsecond apple\r\nready")
         self.tmux("send-keys", "-t", self.pane, "-X", "top-line")
         self.load_flash()
@@ -340,14 +340,14 @@ class FlashTests(unittest.TestCase):
     def wait_cursor(self, terminal, expected):
         deadline = time.monotonic() + 5
         while (self.state("#{copy_cursor_x},#{copy_cursor_y}") != expected
-               or self.state("#{@test-popup-closed}") != "1"):
+               or self.state("#{@test-overlay-closed}") != "1"):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self.fail(f"Cursor did not reach {expected}")
             if select.select([terminal], [], [], min(0.05, remaining))[0]:
                 os.read(terminal, 65536)
 
-    def test_popup_in_bottom_right_split(self):
+    def test_overlay_in_bottom_right_split(self):
         self.pane = self.tmux("split-window", "-h", "-E", "-P", "-F", "#{pane_id}").strip()
         self.pane = self.tmux("split-window", "-v", "-E", "-P", "-F", "#{pane_id}").strip()
         self.copy("one alpha\r\nready")
@@ -361,6 +361,148 @@ class FlashTests(unittest.TestCase):
         self.assertRegex(output, f"\x1b\\[(?:{top + 1}|{top + 2});{left + 1}H".encode())
         os.write(terminal, b"\x03")
         self.wait_output(terminal, b"one alpha")
+
+    def finish_frame(self, terminal, output):
+        if output.rfind(b"\x1b[?2026h") > output.rfind(b"\x1b[?2026l"):
+            output += self.wait_output(terminal, b"\x1b[?2026l")
+        return output
+
+    def test_entry_and_cancellation_have_no_blank_frame_or_cursor_detour(self):
+        self.tmux("set-option", "-as", "terminal-features", ",xterm-256color:sync")
+        self.tmux("set-option", "-w", "window-style", "bg=red")
+        self.tmux("set-option", "-w", "window-active-style", "bg=blue")
+        self.copy("first alpha\r\nsecond apple\r\nready")
+        self.tmux("send-keys", "-t", self.pane, "-X", "top-line", ";",
+                  "send-keys", "-t", self.pane, "-X", "cursor-down", ";",
+                  "send-keys", "-t", self.pane, "-N", 3, "-X", "cursor-right")
+        self.load_flash()
+        terminal = self.attach()
+        initial = self.finish_frame(terminal, self.wait_output(terminal, b"ready"))
+        self.tmux("set-option", "-g", "@test-overlay-closed", 0)
+        os.write(terminal, b"f")
+        opening = self.finish_frame(terminal, self.wait_output(terminal, b"[2m"))
+        os.write(terminal, b"\x03")
+        closing = self.finish_frame(terminal, self.wait_output(terminal, b"first alpha"))
+        self.wait_cursor(terminal, "3,1")
+
+        # Replay every terminal-visible synchronized frame into a real terminal
+        # grid. Checking only the final copy cursor misses the startup glitch.
+        recorder = self.tmux("new-window", "-d", "-E", "-P", "-F", "#{pane_id}").strip()
+        self.tmux("display-message", "-I", "-t", recorder, data=initial.decode())
+        for phase, output in (("opening", opening), ("closing", closing)):
+            frames = output.split(b"\x1b[?2026l")
+            self.assertGreater(len(frames), 1)
+            for index, frame in enumerate(frames[:-1]):
+                with self.subTest(phase=phase, frame=index):
+                    self.tmux("display-message", "-I", "-t", recorder,
+                              data=(frame + b"\x1b[?2026l").decode())
+                    lines = self.tmux("capture-pane", "-p", "-t", recorder).splitlines()
+                    self.assertTrue(lines[0].startswith("first alpha"))
+                    self.assertTrue(lines[1].startswith("second apple"))
+                    grid = self.tmux("capture-pane", "-p", "-R", "-t", recorder)
+                    cell = next(line for line in grid.splitlines() if "C 0,0 " in line)
+                    self.assertIn("bg=blue[4]", cell)
+                    cursor = self.tmux("display-message", "-p", "-t", recorder,
+                                       "#{cursor_flag} #{cursor_x},#{cursor_y}").strip()
+                    if cursor.startswith("1 "):
+                        self.assertEqual(cursor, "1 3,1")
+        for option in ("window-style", "pane-border-style"):
+            self.assertEqual(self.tmux("show-option", "-pq", "-t", self.pane, option), "")
+
+    def test_local_styles_and_window_name_format_are_restored(self):
+        self.tmux("set-option", "-p", "-t", self.pane, "window-style", "")
+        self.tmux("set-option", "-p", "-t", self.pane, "pane-border-style", "fg=green")
+        self.tmux("set-option", "-w", "automatic-rename-format", "#{?pane_in_mode,COPY,OTHER}")
+        title = "Amir's #{pane_id}"
+        self.output(f"\x1b]2;{title}\x07")
+        self.copy("first alpha\r\nready")
+        self.tmux("send-keys", "-t", self.pane, "-X", "top-line")
+        before = self.tmux("show-options", "-p", "-t", self.pane)
+        self.load_flash()
+        terminal = self.attach()
+        self.wait_output(terminal, b"ready")
+        self.find(terminal, "a")
+        self.wait_output(terminal, b"[35m")
+        self.assertEqual(self.state("#{E:automatic-rename-format}"), "COPY")
+        overlay = self.state("#{window_modal_pane}")
+        self.assertEqual(self.tmux("display-message", "-p", "-t", overlay,
+                                   "#{pane_title}").strip(), title)
+        os.write(terminal, b"\x1b")
+        self.wait_cursor(terminal, "6,0")
+        self.assertEqual(self.tmux("show-options", "-p", "-t", self.pane), before)
+        self.assertEqual(self.state("#{automatic-rename-format}"), "#{?pane_in_mode,COPY,OTHER}")
+
+    def test_typeahead_is_kept_while_the_first_frame_is_preparing(self):
+        self.copy("first alpha\r\nsecond apple\r\nready")
+        self.tmux("send-keys", "-t", self.pane, "-X", "top-line")
+        self.load_flash()
+        wrapper = Path(self.directory.name) / "slow-start.sh"
+        wrapper.write_text("#!/bin/sh\ntmux wait-for test-release-startup\n"
+                           f"exec sh {shlex.quote(str(ROOT / 'overlay.sh'))} \"$@\"\n")
+        binding = shlex.split(self.tmux("list-keys", "-T", "copy-mode-vi", "f"))
+        binding[-1] = binding[-1].replace(str(ROOT / "overlay.sh"), str(wrapper))
+        self.tmux(*binding)
+        terminal = self.attach()
+        self.wait_output(terminal, b"ready")
+        self.tmux("set-option", "-g", "@test-overlay-closed", 0)
+        os.write(terminal, b"f")
+        deadline = time.monotonic() + 5
+        while not self.state("#{window_modal_pane}"):
+            if time.monotonic() > deadline:
+                self.fail("Overlay did not start")
+            if select.select([terminal], [], [], 0.01)[0]:
+                os.read(terminal, 65536)
+        os.write(terminal, b"aa")
+        self.tmux("wait-for", "-S", "test-release-startup")
+        self.wait_cursor(terminal, "10,0")
+
+    def test_overlay_preserves_a_zoomed_pane(self):
+        self.tmux("split-window", "-h", "-d", "-E", "-t", self.pane)
+        self.tmux("resize-pane", "-Z", "-t", self.pane)
+        snapshot = self.copy("first alpha\r\nsecond apple\r\nready")
+        self.tmux("send-keys", "-t", self.pane, "-X", "top-line")
+        self.load_flash()
+        terminal = self.attach()
+        self.wait_output(terminal, b"ready")
+        self.find(terminal, "a")
+        self.wait_output(terminal, b"[35m")
+        os.write(terminal, b"a")
+        self.wait_cursor(terminal, "10,0")
+        self.assertEqual(self.state("#{window_zoomed_flag}"), "1")
+        self.assertEqual(self.state(flash.STATE), snapshot.state)
+        self.assertEqual(self.state("#{window_modal_pane}"), "")
+
+    def test_resizing_an_open_overlay_cleans_up(self):
+        self.copy("first alpha\r\nsecond apple\r\nready")
+        self.tmux("send-keys", "-t", self.pane, "-X", "top-line")
+        self.load_flash()
+        terminal = self.attach()
+        self.wait_output(terminal, b"ready")
+        self.find(terminal, "a")
+        self.wait_output(terminal, b"[35m")
+        self.tmux("resize-window", "-x", 30, "-y", 8)
+        self.wait_cursor(terminal, "6,0")
+        self.assertEqual(self.state("#{window_modal_pane}"), "")
+        self.assertNotIn("@flash-", self.tmux("show-options", "-p", "-t", self.pane))
+
+    def test_failed_overlay_creation_restores_options(self):
+        self.pane = self.tmux("new-pane", "-O", "-B", "none", "-E", "-P",
+                              "-x", 40, "-y", 10, "-X", 0, "-Y", 0,
+                              "-F", "#{pane_id}").strip()
+        self.copy("first alpha\r\nready")
+        self.tmux("send-keys", "-t", self.pane, "-X", "top-line")
+        before = self.tmux("show-options", "-p", "-t", self.pane)
+        rename = self.tmux("show-option", "-wq", "-t", self.pane, "automatic-rename-format")
+        self.load_flash()
+        terminal = self.attach()
+        self.wait_output(terminal, b"ready")
+        self.tmux("set-option", "-g", "@test-overlay-closed", 0)
+        os.write(terminal, b"f")
+        self.wait_output(terminal, b"already has a modal pane")
+        self.wait_cursor(terminal, "0,0")
+        self.assertEqual(self.tmux("show-options", "-p", "-t", self.pane), before)
+        self.assertEqual(self.tmux("show-option", "-wq", "-t", self.pane,
+                                   "automatic-rename-format"), rename)
 
 
 if __name__ == "__main__":

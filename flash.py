@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import termios
+import time
 import tty
 import unicodedata
 from dataclasses import dataclass
@@ -171,12 +172,18 @@ class Terminal:
     KEYS.update({f"\x1b[{code}~".encode(): curses.KEY_F1 + index
                  for index, code in enumerate((15, 17, 18, 19, 20, 21, 23, 24), 4)})
 
+    def __init__(self, pane):
+        self.pane = pane
+        self.overlay = os.environ["TMUX_PANE"]
+        self.presented = False
+        self.pending = b""
+
     def __enter__(self):
         self.fd = sys.stdin.fileno()
         self.settings = termios.tcgetattr(self.fd)
         self.resized = False
         self.resize_handler = signal.signal(signal.SIGWINCH, self.resize)
-        # TCSANOW preserves characters typed while the popup was starting.
+        # TCSANOW preserves characters typed while the helper was starting.
         tty.setraw(self.fd, termios.TCSANOW)
         return self
 
@@ -184,7 +191,7 @@ class Terminal:
         self.hide_cursor()
         termios.tcsetattr(self.fd, termios.TCSANOW, self.settings)
         signal.signal(signal.SIGWINCH, self.resize_handler)
-        # Leave the last frame intact. Tmux restores the original pane on close.
+        # Leave the last frame intact. Tmux reveals the original pane on exit.
 
     def resize(self, *_):
         self.resized = True
@@ -194,7 +201,7 @@ class Terminal:
         sys.stdout.flush()
 
     def handoff_cursor(self, match):
-        # Position the hidden popup cursor at the destination before tmux
+        # Position the hidden overlay cursor at the destination before tmux
         # reveals the underlying copy cursor at the same location.
         sys.stdout.write(f"\x1b[?25l\x1b[{match.row + 1};{match.column + 1}H")
         sys.stdout.flush()
@@ -202,17 +209,54 @@ class Terminal:
     def draw(self, snapshot, direction, hints=None, anchor=None):
         sys.stdout.write(render_frame(snapshot, direction, hints, anchor))
         sys.stdout.flush()
+        if not self.presented:
+            self.present(snapshot)
+
+    def present(self, snapshot):
+        # A cursor-position reply is a rendering barrier: tmux has consumed the
+        # entire frame before replying. A flush alone only writes to the PTY.
+        column = min(snapshot.cursor_x, snapshot.width - 1) + 1
+        reply = f"\x1b[{snapshot.cursor_y + 1};{column}R".encode()
+        sys.stdout.write("\x1b[6n")
+        sys.stdout.flush()
+        deadline = time.monotonic() + 2
+        while reply not in self.pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.fd], [], [], remaining)[0]:
+                raise OSError("timed out preparing overlay")
+            data = os.read(self.fd, 4096)
+            if not data:
+                raise OSError("overlay input closed")
+            self.pending += data
+        self.pending = self.pending.replace(reply, b"", 1)
+
+        metadata = tmux("display-message", "-p", "-t", self.pane,
+                        STATE + " #{pane_left} #{pane_top}").strip()
+        state, left, top = metadata.rsplit(" ", 2)
+        if self.resized or state != snapshot.state:
+            raise ValueError("pane changed; try again")
+        tmux("move-pane", "-t", self.overlay, "-X", left, "-Y", top)
+        self.presented = True
+
+    def read(self, size):
+        if self.pending:
+            data, self.pending = self.pending[:size], self.pending[size:]
+            return data
+        return os.read(self.fd, size)
 
     def get_wch(self):
         while not self.resized:
-            if not select.select([self.fd], [], [], 0.1)[0]:
+            if not self.pending and not select.select([self.fd], [], [], 0.1)[0]:
                 continue
-            data = os.read(self.fd, 1)
+            data = self.read(1)
             if not data:
                 return "\x1b"
             if data == b"\x1b":
-                while select.select([self.fd], [], [], 0.01)[0]:
-                    data += os.read(self.fd, 1)
+                while self.pending or select.select([self.fd], [], [], 0.01)[0]:
+                    part = self.read(1)
+                    if not part:
+                        break
+                    data += part
                     if data in self.KEYS:
                         return self.KEYS[data]
                     if not any(key.startswith(data) for key in self.KEYS):
@@ -226,7 +270,7 @@ class Terminal:
             elif data[0] >= 0xC0:
                 length = 2
             while len(data) < length:
-                part = os.read(self.fd, length - len(data))
+                part = self.read(length - len(data))
                 if not part:
                     return "\x1b"
                 data += part
@@ -334,12 +378,12 @@ def main():
     message = None
     try:
         snapshot = Snapshot.capture(pane)
-        with Terminal() as screen:
+        with Terminal(pane) as screen:
             message, replay = interact(screen, pane, snapshot,
                                        1 if direction == "forward" else -1)
         if replay is not None:
-            # The binding replays this key only after the popup closes,
-            # so keys such as y reach copy mode instead of the popup.
+            # The binding replays this key only after the overlay closes,
+            # so keys such as y reach copy mode instead of the helper.
             tmux("set-option", "-p", "-t", pane, "@flash-replay-key", replay)
     except KeyboardInterrupt:
         return 0

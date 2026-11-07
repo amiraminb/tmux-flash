@@ -48,15 +48,17 @@ set -g @flash-backward-key S
 
 ## How it works
 
-1. `f`/`F` opens a borderless, pane-sized popup styled like the active pane. A tiny bootstrap paints the pane text before Python starts.
-2. The helper captures copy mode's visible text, original colors, and cursor position with `capture-pane -e -M`, dims only the chosen direction, and waits for a character.
-3. It moves the copy cursor to the next or previous match using native tmux commands, then assigns your 22 labels to the following matches in that direction.
-4. The popup displays those labels, with the cursor at the first match.
-5. Choosing a label moves the cursor again and closes the popup. A normal key is forwarded after the popup closes. The viewport and selection anchor are preserved.
+1. `f`/`F` creates a borderless floating overlay **off-screen**, keeping the original text and active-pane colors visible during startup.
+2. The helper captures copy mode's visible text, original colors, and cursor position with `capture-pane -e -M`, then paints the first directionally dimmed frame.
+3. After tmux acknowledges the complete frame, the overlay moves into place with its cursor already positioned. It then waits for a character.
+4. The helper moves the copy cursor to the next or previous match using native tmux commands and displays your 22 labels at further matches.
+5. Choosing a label moves the cursor again and closes the overlay. A normal key is forwarded after it closes. The viewport, zoom, and selection anchor are preserved.
 
 Python starts once per search, with site-package loading disabled (`python3 -S`). Matching and label selection happen in memory; there is no background process or package dependency.
 
-Rendering uses buffered ANSI frames and synchronized updates. It keeps text on screen during redraws and popup teardown, avoiding alternate-screen switches and screen clears.
+Rendering uses buffered ANSI frames and synchronized updates. Preparing the overlay before revealing it avoids the popup's blank startup frame and top-left cursor jump. Teardown keeps the last frame intact until tmux reveals the original copy cursor. Source styles and the automatic window-name format are restored, including option inheritance.
+
+The overlay is window-modal: other clients viewing the same window see it too.
 
 The binding uses the `copy-mode-vi` key table (`set -g mode-keys vi`).
 
