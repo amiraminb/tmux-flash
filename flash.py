@@ -28,6 +28,15 @@ def tmux(*args):
     )
 
 
+def assign_labels(matches):
+    """Give the nearest matches one key; the last letters become two-key prefixes."""
+    extra = max(0, len(matches) - len(LABELS))
+    prefixes = min(len(LABELS), -(-extra // (len(LABELS) - 1)))
+    singles = LABELS[:len(LABELS) - prefixes]
+    doubles = (prefix + key for prefix in reversed(LABELS[len(singles):]) for key in LABELS)
+    return dict(zip([*singles, *doubles], matches))
+
+
 def char_width(char):
     if unicodedata.category(char) in ("Mn", "Me", "Cf"):
         return 0
@@ -107,7 +116,7 @@ class Snapshot:
             matches.reverse()
         if not matches:
             return None, {}
-        return matches[0], dict(zip(LABELS, matches[1:]))
+        return matches[0], assign_labels(matches[1:])
 
 
 def render_frame(snapshot, direction, hints=None, anchor=None):
@@ -140,8 +149,13 @@ def render_frame(snapshot, direction, hints=None, anchor=None):
                     dimmed = should_dim
                 output.append(text)
                 column += width
-    for label, match in (hints or {}).items():
-        output.append(f"\x1b[{match.row + 1};{match.column + 1}H{RESET}\x1b[1;7m\x1b[35m{label}")
+    hints = hints or {}
+    taken = {(match.row, match.column) for match in [*hints.values(), anchor] if match}
+    for label, match in hints.items():
+        output.append(f"\x1b[{match.row + 1};{match.column + 1}H{RESET}\x1b[1;7m\x1b[35m{label[0]}")
+        beside = (match.row, match.column + 1)
+        if label[1:] and beside[1] < snapshot.width and beside not in taken:
+            output.append(f"\x1b[36m{label[1:]}")
     row, column = snapshot.cursor_y, snapshot.cursor_x
     if anchor is not None:
         row, column = anchor.row, anchor.column
@@ -326,6 +340,12 @@ def interact(screen, pane, snapshot, direction):
         key = read_key(screen)
         if key is None:
             return None, None
+        group = {label[1:]: match for label, match in hints.items()
+                 if label[1:] and label[0] == key}
+        if group:
+            hints = group
+            screen.draw(snapshot, direction, hints, anchor)
+            continue
         if key in hints:
             screen.hide_cursor()
             message = jump(pane, snapshot, hints[key])

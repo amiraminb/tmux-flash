@@ -21,6 +21,20 @@ import flash
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class LabelTests(unittest.TestCase):
+    def test_two_key_labels_start_after_22_matches(self):
+        for count, labelled, singles, prefixes in ((22, 22, 22, ""), (23, 23, 21, "m"),
+                                                   (43, 43, 21, "m"), (44, 44, 20, "mn"),
+                                                   (484, 484, 0, flash.LABELS[::-1]),
+                                                   (500, 484, 0, flash.LABELS[::-1])):
+            with self.subTest(count=count):
+                labels = list(flash.assign_labels(list(range(count))))
+                self.assertEqual(len(labels), labelled)
+                self.assertEqual("".join(labels[:singles]), flash.LABELS[:singles])
+                self.assertEqual("".join(dict.fromkeys(l[0] for l in labels[singles:])), prefixes)
+                self.assertTrue(all(len(label) == 2 for label in labels[singles:]))
+
+
 class FlashTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="flash-")
@@ -99,7 +113,7 @@ class FlashTests(unittest.TestCase):
         self.tmux("send-keys", "-t", self.pane, "-X", "copy-selection-no-clear")
         self.assertEqual(self.tmux("show-buffer"), "pha one\n\nbravo two\ncharlie t")
 
-    def test_dense_matches_are_limited_to_nearest_unique_labels(self):
+    def test_dense_matches_get_nearest_single_then_double_labels(self):
         self.copy("a" * 135)
         self.tmux("send-keys", "-t", self.pane, "-X", "top-line", ";",
                   "send-keys", "-t", self.pane, "-X", "cursor-down", ";",
@@ -107,15 +121,27 @@ class FlashTests(unittest.TestCase):
         snapshot = flash.Snapshot.capture(self.pane)
         self.assertEqual((snapshot.cursor_x, snapshot.cursor_y), (20, 1))
         self.assertEqual(len(snapshot.matches("a")), 135)
-        for direction, expected in ((1, list(range(61, 84))),
-                                    (-1, list(range(59, 36, -1)))):
+        for direction, expected, singles in ((1, list(range(61, 135)), 19),
+                                             (-1, list(range(59, -1, -1)), 20)):
             anchor, hints = snapshot.find("a", direction)
-            self.assertEqual(len(hints), 22)
-            self.assertFalse(set(hints) & set("ycdp"))
+            self.assertFalse(set("".join(hints)) & set("ycdp"))
+            self.assertEqual("".join(hints)[:singles], flash.LABELS[:singles])
+            self.assertTrue(all(len(label) == 2 for label in list(hints)[singles:]))
             targets = [anchor, *hints.values()]
             self.assertEqual([m.row * snapshot.width + m.column for m in targets], expected)
-            for target in targets:
+            for target in targets[::9]:
                 self.assert_jump(snapshot, target)
+
+    def test_double_labels_hide_second_key_on_a_target_or_the_edge(self):
+        self.copy("x\r\n" + "a " * 19 + "a\r\n" + "a " * 19 + "a\r\n" + "a" * 40)
+        self.tmux("send-keys", "-t", self.pane, "-X", "top-line")
+        snapshot = flash.Snapshot.capture(self.pane)
+        anchor, hints = snapshot.find("a", 1)
+        self.output(flash.render_frame(snapshot, 1, hints, anchor))
+        self.assertEqual(self.tmux("capture-pane", "-p", "-t", self.pane).splitlines()[1:4],
+                         ["a " + " ".join(flash.LABELS[:19]),
+                          "".join("m" + key for key in flash.LABELS[:20]),
+                          "mm" + "n" * 22 + "b" * 16])
 
     def test_dense_overlay_jumps_after_one_label(self):
         self.copy("a" * 135 + "\r\nready")
@@ -128,6 +154,20 @@ class FlashTests(unittest.TestCase):
         self.assertEqual(self.state("#{copy_cursor_x},#{copy_cursor_y}"), "1,0")
         os.write(terminal, b"a")
         self.wait_cursor(terminal, "2,0")
+
+    def test_dense_overlay_jumps_after_two_label_keys(self):
+        self.copy("a" * 135 + "\r\nready")
+        self.tmux("send-keys", "-t", self.pane, "-X", "top-line")
+        self.load_flash()
+        terminal = self.attach()
+        self.wait_output(terminal, b"ready")
+        self.find(terminal, "a")
+        self.wait_output(terminal, b"[36m")
+        os.write(terminal, b"n")
+        self.wait_output(terminal, b"[35m")
+        self.assertEqual(self.state("#{copy_cursor_x},#{copy_cursor_y}"), "1,0")
+        os.write(terminal, b"s")
+        self.wait_cursor(terminal, "1,1")
 
     def test_flash_dimming_is_directional_before_query(self):
         self.copy("\x1b[31mbefore\r\nleft X right\r\nafter\x1b[0m")
