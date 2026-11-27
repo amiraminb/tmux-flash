@@ -15,7 +15,7 @@ Matches are case-sensitive and cover the visible pane, including scrolled-back t
 
 Labels are lowercase: `asfghjklqwertuiozxvbnm`, matching the Neovim setup and excluding `y`, `c`, `d`, and `p`.
 
-The cursor stays in copy mode. Start a selection with `v`, then use `f` to extend it to a target.
+The cursor stays in copy mode. Start a selection with `v`, then use `f` to extend it to a target. While Flash waits, the overlay paints the selection (character, line or rectangle) in your `mode-style` colors and extends it to the first match.
 
 ## Install
 

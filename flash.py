@@ -20,6 +20,13 @@ STATE = "#{pane_in_mode} #{pane_width} #{pane_height} #{scroll_position}"
 SGR = re.compile(r"(\x1b\[[0-9;:]*m)")
 RESET = "\x1b[0m"
 DIM = "\x1b[2m"
+SELECTION = ("#{selection_present} #{selection_active} #{selection_mode} #{rectangle_toggle} "
+             "#{selection_start_x} #{selection_start_y} #{selection_end_x} #{selection_end_y} "
+             "#{e|-:#{history_size},#{scroll_position}} #{mode-style}")
+COLORS = {name: index for index, name in enumerate(
+    ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"))}
+ATTRIBUTES = {"bold": "1", "dim": "2", "italics": "3", "underscore": "4", "blink": "5",
+              "reverse": "7", "strikethrough": "9"}
 
 
 def tmux(*args):
@@ -61,6 +68,71 @@ def cells(line):
         yield column, text, width
 
 
+def color_code(value, foreground):
+    base = 30 if foreground else 40
+    value = value.removeprefix("theme")
+    if value == "default":
+        return f"{base + 9}"
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+        red, green, blue = (int(value[index:index + 2], 16) for index in (1, 3, 5))
+        return f"{base + 8};2;{red};{green};{blue}"
+    if match := re.fullmatch(r"colou?r(\d{1,3})", value):
+        return f"{base + 8};5;{match.group(1)}"
+    bright = value.startswith("bright")
+    if (name := value.removeprefix("bright")) in COLORS:
+        return f"{base + (60 if bright else 0) + COLORS[name]}"
+    return None
+
+
+# Copy mode paints its selection with the mode-style option; mirror it so the overlay matches.
+def style_sgr(style):
+    codes = []
+    for part in re.split(r"[,\s]+", style.strip()):
+        key, _, value = part.partition("=")
+        code = color_code(value, key == "fg") if key in ("fg", "bg") else ATTRIBUTES.get(key)
+        if code:
+            codes.append(code)
+    return f"\x1b[{';'.join(codes)}m" if codes else "\x1b[7m"
+
+
+@dataclass(frozen=True)
+class Selection:
+    mode: str
+    start: tuple
+    end: tuple
+    follows: bool
+    sgr: str
+
+    # Char selections keep the anchor in start. Line selections are sorted, so the
+    # anchor is the row that is not the cursor's. Rows are viewport rows.
+    @classmethod
+    def parse(cls, text, cursor):
+        present, active, mode, rectangle, *edges, top, style = text.split(" ", 9)
+        if "1" not in (present, active):
+            return None
+        try:
+            start_x, start_y, end_x, end_y, top = map(int, (*edges, top))
+        except ValueError:
+            return None
+        start, end = (start_y - top, start_x), (end_y - top, end_x)
+        follows = active == "1"
+        if rectangle == "1":
+            mode = "rectangle"
+        elif follows and mode == "line":
+            start = (start[0] if start[0] != cursor[0] else end[0], 0)
+        return cls(mode, start, end, follows, style_sgr(style))
+
+    def contains(self, row, column, end):
+        first, last = self.start, end if self.follows else self.end
+        if self.mode == "line":
+            return min(first[0], last[0]) <= row <= max(first[0], last[0])
+        if self.mode == "rectangle":
+            return (min(first[0], last[0]) <= row <= max(first[0], last[0])
+                    and min(first[1], last[1]) <= column <= max(first[1], last[1]))
+        first, last = sorted((first, last))
+        return first <= (row, column) <= last
+
+
 @dataclass(frozen=True)
 class Match:
     row: int
@@ -77,6 +149,7 @@ class Snapshot:
     ansi_lines: list
     cursor_x: int
     cursor_y: int
+    selection: "Selection | None" = None
 
     @classmethod
     def capture(cls, pane):
@@ -85,18 +158,20 @@ class Snapshot:
         output = tmux(
             "display-message", "-p", "-t", pane,
             STATE + " #{copy_cursor_x} #{copy_cursor_y}", ";",
+            "display-message", "-p", "-t", pane, SELECTION, ";",
             "capture-pane", "-p", "-e", "-M", "-t", pane,
             "-S", "#{e|-:0,#{scroll_position}}",
             "-E", "#{e|-:#{e|-:#{pane_height},1},#{scroll_position}}",
         )
-        metadata, content = output.split("\n", 1)
+        metadata, selection, content = output.split("\n", 2)
         state, cursor_x, cursor_y = metadata.rsplit(" ", 2)
         mode, width, height, _ = map(int, state.split())
         if not mode:
             raise ValueError("enter copy mode first")
         ansi_lines = content.split("\n")[:height]
+        cursor = (int(cursor_y), int(cursor_x))
         return cls(state, width, height, [SGR.sub("", line) for line in ansi_lines], ansi_lines,
-                   int(cursor_x), int(cursor_y))
+                   cursor[1], cursor[0], Selection.parse(selection, cursor))
 
     def matches(self, query):
         return [
@@ -119,12 +194,25 @@ class Snapshot:
         return matches[0], assign_labels(matches[1:])
 
 
-def render_frame(snapshot, direction, hints=None, anchor=None):
+def restyle(old, new, styles, selection):
+    if old == (False, False) and new == (True, False):
+        return DIM
+    return RESET + "".join(styles) + paint(new, selection)
+
+
+def paint(state, selection):
+    dimmed, selected = state
+    return selection.sgr if selected else DIM if dimmed else ""
+
+
+def render_frame(snapshot, direction, hints=None, anchor=None, cursor=True):
     """Paint a complete frame without clearing or switching terminal screens."""
     output = ["\x1b[?2026h\x1b[?25l\x1b[?7l", RESET]
     original_styles = []
-    dimmed = False
-    cursor = snapshot.cursor_y * snapshot.width + snapshot.cursor_x
+    state = (False, False)
+    selection = snapshot.selection
+    end = (anchor.row, anchor.column) if anchor else (snapshot.cursor_y, snapshot.cursor_x)
+    origin = snapshot.cursor_y * snapshot.width + snapshot.cursor_x
     for row, line in enumerate(snapshot.ansi_lines):
         output.append(f"\x1b[{row + 1};1H")
         column = 0
@@ -137,16 +225,16 @@ def render_frame(snapshot, direction, hints=None, anchor=None):
                     original_styles.clear()
                 original_styles.append(token)
                 output.append(token)
-                if dimmed:
-                    output.append(DIM)
+                output.append(paint(state, selection) if state != (False, False) else "")
                 continue
             for _, text, width in cells(token):
                 if column + width > snapshot.width:
                     break
-                should_dim = direction * (row * snapshot.width + column - cursor) > 0
-                if should_dim != dimmed:
-                    output.append(DIM if should_dim else RESET + "".join(original_styles))
-                    dimmed = should_dim
+                wanted = (direction * (row * snapshot.width + column - origin) > 0,
+                          selection is not None and selection.contains(row, column, end))
+                if wanted != state:
+                    output.append(restyle(state, wanted, original_styles, selection))
+                    state = wanted
                 output.append(text)
                 column += width
     hints = hints or {}
@@ -156,14 +244,15 @@ def render_frame(snapshot, direction, hints=None, anchor=None):
         beside = (match.row, match.column + 1)
         if label[1:] and beside[1] < snapshot.width and beside not in taken:
             output.append(f"\x1b[36m{label[1:]}")
-    row, column = snapshot.cursor_y, snapshot.cursor_x
+    row, column = end
     if anchor is not None:
-        row, column = anchor.row, anchor.column
+        selected = selection.sgr if selection is not None and selection.contains(row, column, end) else ""
         for x, text, _ in cells(snapshot.lines[row]):
             if x == column:
-                output.append(f"\x1b[{row + 1};{column + 1}H{RESET}\x1b[1m{text}")
+                output.append(f"\x1b[{row + 1};{column + 1}H{RESET}{selected}\x1b[1m{text}")
                 break
-    output.append(f"{RESET}\x1b[{row + 1};{min(column, snapshot.width - 1) + 1}H\x1b[?25h\x1b[?2026l")
+    show = "\x1b[?25h" if cursor else ""
+    output.append(f"{RESET}\x1b[{row + 1};{min(column, snapshot.width - 1) + 1}H{show}\x1b[?2026l")
     return "".join(output)
 
 
@@ -220,8 +309,8 @@ class Terminal:
         sys.stdout.write(f"\x1b[?25l\x1b[{match.row + 1};{match.column + 1}H")
         sys.stdout.flush()
 
-    def draw(self, snapshot, direction, hints=None, anchor=None):
-        sys.stdout.write(render_frame(snapshot, direction, hints, anchor))
+    def draw(self, snapshot, direction, hints=None, anchor=None, cursor=True):
+        sys.stdout.write(render_frame(snapshot, direction, hints, anchor, cursor))
         sys.stdout.flush()
         if not self.presented:
             self.present(snapshot)
@@ -334,6 +423,8 @@ def interact(screen, pane, snapshot, direction):
     if message is None:
         screen.handoff_cursor(anchor)
     if message is not None or not hints:
+        if message is None and snapshot.selection is not None:
+            screen.draw(snapshot, direction, None, anchor, cursor=False)
         return message, None
     screen.draw(snapshot, direction, hints, anchor)
     while True:
@@ -351,6 +442,8 @@ def interact(screen, pane, snapshot, direction):
             message = jump(pane, snapshot, hints[key])
             if message is None:
                 screen.handoff_cursor(hints[key])
+                if snapshot.selection is not None:
+                    screen.draw(snapshot, direction, None, hints[key], cursor=False)
             return message, None
         replay = tmux_key(key)
         if replay is not None:

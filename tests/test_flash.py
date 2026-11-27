@@ -35,6 +35,48 @@ class LabelTests(unittest.TestCase):
                 self.assertTrue(all(len(label) == 2 for label in labels[singles:]))
 
 
+class StyleTests(unittest.TestCase):
+    def test_mode_style_becomes_sgr(self):
+        for style, sgr in (("fg=#112233,bg=#445566", "\x1b[38;2;17;34;51;48;2;68;85;102m"),
+                           ("noattr,bg=themeyellow,fg=themeblack", "\x1b[43;30m"),
+                           ("fg=colour141,bg=brightred,bold", "\x1b[38;5;141;101;1m"),
+                           ("fg=default,bg=default", "\x1b[39;49m"),
+                           ("noattr", "\x1b[7m")):
+            with self.subTest(style=style):
+                self.assertEqual(flash.style_sgr(style), sgr)
+
+    def test_selection_shapes(self):
+        sgr = flash.style_sgr("reverse")
+        char = flash.Selection("char", (1, 5), (3, 2), True, sgr)
+        self.assertEqual([char.contains(row, column, (3, 2)) for row, column in
+                          ((1, 4), (1, 5), (2, 0), (2, 39), (3, 2), (3, 3))],
+                         [False, True, True, True, True, False])
+        self.assertTrue(char.contains(1, 4, (0, 0)) and not char.contains(1, 6, (0, 0)))
+        line = flash.Selection("line", (4, 0), (4, 0), True, sgr)
+        self.assertEqual([line.contains(row, 7, (2, 3)) for row in range(1, 6)],
+                         [False, True, True, True, False])
+        rectangle = flash.Selection("rectangle", (1, 4), (2, 6), True, sgr)
+        self.assertEqual([rectangle.contains(row, column, (3, 2)) for row, column in
+                          ((1, 1), (1, 3), (2, 5), (2, 4), (3, 2), (4, 3))],
+                         [False, True, False, True, True, False])
+        frozen = flash.Selection("char", (0, 1), (0, 4), False, sgr)
+        self.assertEqual([frozen.contains(0, column, (9, 9)) for column in range(0, 7)],
+                         [False, True, True, True, True, False, False])
+
+    def test_selection_parse_reads_tmux_formats(self):
+        text = "1 1 char 0 0 40 17 37 31 fg=#112233,bg=#445566"
+        selection = flash.Selection.parse(text, (6, 17))
+        self.assertEqual((selection.mode, selection.start, selection.end, selection.follows),
+                         ("char", (9, 0), (6, 17), True))
+        self.assertIsNone(flash.Selection.parse("0 0 char 0     31 fg=red", (6, 17)))
+        self.assertIsNone(flash.Selection.parse("1 1 char 0 x 1 2 3 31 fg=red", (6, 17)))
+        self.assertIsNone(flash.Selection.parse("1 1 char 0     31 fg=red", (6, 17)))
+        line = flash.Selection.parse("1 1 line 0 0 38 0 40 31 fg=red", (7, 0))
+        self.assertEqual((line.mode, line.start), ("line", (9, 0)))
+        rectangle = flash.Selection.parse("0 1 char 1 17 37 17 37 31 fg=red", (6, 17))
+        self.assertEqual(rectangle.mode, "rectangle")
+
+
 class FlashTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="flash-")
@@ -202,6 +244,69 @@ class FlashTests(unittest.TestCase):
         self.assertEqual(self.tmux("capture-pane", "-p", "-t", self.pane).splitlines()[:3],
                          ["first alpha", "second apple", "ready"])
 
+    def cell(self, row, column, pane=None):
+        grid = self.tmux("capture-pane", "-p", "-R", "-t", pane or self.pane)
+        return next(line for line in grid.splitlines() if f"C {row},{column} " in line)
+
+    def select(self, text, columns, rows=0):
+        self.copy(text)
+        self.tmux("set-option", "-wg", "mode-style", "fg=#112233,bg=#445566")
+        self.tmux("send-keys", "-t", self.pane, "-X", "top-line", ";",
+                  "send-keys", "-t", self.pane, "-N", 2, "-X", "cursor-right", ";",
+                  "send-keys", "-t", self.pane, "-X", "begin-selection", ";",
+                  "send-keys", "-t", self.pane, "-N", columns, "-X", "cursor-right")
+        if rows:
+            self.tmux("send-keys", "-t", self.pane, "-N", rows, "-X", "cursor-down")
+        return flash.Snapshot.capture(self.pane)
+
+    def test_selection_is_painted_while_flash_waits_for_a_character(self):
+        snapshot = self.select("alpha beta gamma\r\nsecond line", 5)
+        self.assertEqual(snapshot.selection.follows, True)
+        self.output(flash.render_frame(snapshot, 1))
+        for column, painted in ((1, False), (2, True), (5, True), (7, True), (8, False)):
+            with self.subTest(column=column):
+                self.assertEqual("bg=#445566" in self.cell(0, column), painted)
+
+    def test_selection_extends_to_the_first_match(self):
+        snapshot = self.select("alpha beta gamma\r\nsecond line", 1)
+        anchor, hints = snapshot.find("a", 1)
+        self.assertEqual((anchor.row, anchor.column), (0, 4))
+        self.output(flash.render_frame(snapshot, 1, hints, anchor))
+        for column, painted in ((2, True), (4, True), (5, False), (9, False)):
+            with self.subTest(column=column):
+                self.assertEqual("bg=#445566" in self.cell(0, column), painted)
+
+    def test_selection_spans_rows_up_to_the_match(self):
+        snapshot = self.select("alpha beta gamma\r\nsecond apple pie", 1, rows=1)
+        anchor, _ = snapshot.find("p", 1)
+        self.assertEqual((anchor.row, anchor.column), (1, 8))
+        self.output(flash.render_frame(snapshot, 1, None, anchor))
+        for row, column, painted in ((0, 1, False), (0, 2, True), (0, 39, True),
+                                     (1, 0, True), (1, 8, True), (1, 9, False)):
+            with self.subTest(row=row, column=column):
+                self.assertEqual("bg=#445566" in self.cell(row, column), painted)
+
+    def test_selection_follows_a_backward_jump(self):
+        snapshot = self.select("alpha beta gamma", 8)
+        anchor, _ = snapshot.find("a", -1)
+        self.assertEqual((anchor.row, anchor.column), (0, 9))
+        self.output(flash.render_frame(snapshot, -1, None, anchor))
+        for column, painted in ((1, False), (2, True), (9, True), (10, False)):
+            with self.subTest(column=column):
+                self.assertEqual("bg=#445566" in self.cell(0, column), painted)
+
+    def test_frame_without_a_selection_is_unchanged(self):
+        snapshot = self.copy("alpha beta\r\n")
+        self.assertIsNone(snapshot.selection)
+        self.output(flash.render_frame(snapshot, 1))
+        self.assertNotIn("bg=#445566", self.cell(0, 3))
+
+    def test_dimming_is_kept_outside_the_selection(self):
+        snapshot = self.select("alpha beta gamma\r\nsecond line", 1)
+        self.output(flash.render_frame(snapshot, 1))
+        self.assertNotIn("attr=DIM", self.cell(0, 3))
+        self.assertIn("attr=DIM", self.cell(0, 12))
+
     def test_resize_aborts_without_moving(self):
         snapshot = self.copy("alpha beta\r\n")
         self.tmux("resize-window", "-x", 50, "-y", 10)
@@ -276,6 +381,25 @@ class FlashTests(unittest.TestCase):
         self.assertEqual(self.state("#{copy_cursor_x},#{copy_cursor_y}"), "7,1")
         os.write(terminal, b"\x1b")
         self.wait_cursor(terminal, "7,1")
+
+    def test_real_overlay_shows_the_selection_while_hints_wait(self):
+        self.copy("first alpha\r\nsecond apple\r\nready")
+        self.tmux("set-option", "-wg", "mode-style", "fg=#112233,bg=#445566")
+        self.tmux("send-keys", "-t", self.pane, "-X", "top-line", ";",
+                  "send-keys", "-t", self.pane, "-N", 2, "-X", "cursor-right", ";",
+                  "send-keys", "-t", self.pane, "-X", "begin-selection")
+        self.load_flash()
+        terminal = self.attach()
+        self.wait_output(terminal, b"ready")
+        self.find(terminal, "a")
+        self.wait_output(terminal, b"[35m")
+        overlay = next(pane for pane in self.tmux("list-panes", "-F", "#{pane_id}").split()
+                       if pane != self.pane)
+        for column, painted in ((1, False), (2, True), (5, True), (6, True), (7, False)):
+            with self.subTest(column=column):
+                self.assertEqual("bg=#445566" in self.cell(0, column, overlay), painted)
+        os.write(terminal, b"\x1b")
+        self.wait_cursor(terminal, "6,0")
 
     def test_overlay_exit_keeps_content_visible(self):
         self.copy("first alpha\r\nsecond apple\r\nready")
